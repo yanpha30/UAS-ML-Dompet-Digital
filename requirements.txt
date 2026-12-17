@@ -1,0 +1,8 @@
+streamlit
+pandas
+openpyxl
+scikit-learn
+xgboost
+joblib
+matplotlib
+wordcloud
