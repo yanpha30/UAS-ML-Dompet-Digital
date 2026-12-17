@@ -1,9 +1,19 @@
+import os
 import re
 import joblib
 import pandas as pd
 import matplotlib.pyplot as plt
 import streamlit as st
 from wordcloud import WordCloud
+
+from sklearn.preprocessing import LabelEncoder
+from sklearn.model_selection import train_test_split
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.naive_bayes import MultinomialNB
+from sklearn.ensemble import RandomForestClassifier, StackingClassifier
+from sklearn.svm import SVC
+from sklearn.linear_model import LogisticRegression
+from xgboost import XGBClassifier
 
 # =============================
 # KONFIGURASI HALAMAN
@@ -13,27 +23,6 @@ st.set_page_config(
     page_icon="📊",
     layout="wide"
 )
-
-# =============================
-# LOAD MODEL, TF-IDF & ENCODER
-# =============================
-@st.cache_resource
-def load_artifacts():
-    model = joblib.load("stacking_dompet_digital_model.pkl")
-    tfidf = joblib.load("tfidf_vectorizer_stacking.pkl")
-    label_encoder = joblib.load("label_encoder_stacking.pkl")
-    return model, tfidf, label_encoder
-
-try:
-    model, tfidf, label_encoder = load_artifacts()
-except FileNotFoundError as e:
-    st.error(
-        f"File model tidak ditemukan: {e.filename}. "
-        "Pastikan file 'stacking_dompet_digital_model.pkl', "
-        "'tfidf_vectorizer_stacking.pkl', dan 'label_encoder_stacking.pkl' "
-        "berada di folder yang sama dengan app.py."
-    )
-    st.stop()
 
 # =============================
 # FUNGSI PREPROCESSING (SAMA DENGAN NOTEBOOK TUGAS 8)
@@ -47,6 +36,83 @@ def clean_text(text):
     text = re.sub(r"[^a-z0-9\s]", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
+
+# =============================
+# FUNGSI LATIH MODEL OTOMATIS (FALLBACK JIKA .PKL BEDA VERSI)
+# =============================
+def train_fallback_model(dataset_path="dataset_aplikasi_dompet_digital.xlsx"):
+    df = pd.read_excel(dataset_path, sheet_name="Dataset_Ulasan")
+    df = df.dropna(subset=["komentar", "sentimen"]).copy()
+    df["komentar"] = df["komentar"].astype(str).str.strip()
+    df = df[df["komentar"] != ""].drop_duplicates(subset=["komentar", "sentimen"]).copy()
+
+    df["komentar_clean"] = df["komentar"].apply(clean_text)
+    df = df[df["komentar_clean"] != ""].drop_duplicates(subset=["komentar_clean", "sentimen"]).copy()
+
+    label_encoder = LabelEncoder()
+    y_encoded = label_encoder.fit_transform(df["sentimen"])
+
+    X_train, _, y_train, _ = train_test_split(
+        df["komentar_clean"],
+        y_encoded,
+        test_size=0.2,
+        random_state=42,
+        stratify=y_encoded
+    )
+
+    vectorizer = TfidfVectorizer(max_features=5000)
+    X_train_tfidf = vectorizer.fit_transform(X_train)
+
+    estimators = [
+        ("nb", MultinomialNB()),
+        ("rf", RandomForestClassifier(n_estimators=200, random_state=42, class_weight="balanced")),
+        ("svm", SVC(kernel="linear", probability=True, random_state=42, class_weight="balanced")),
+        ("xgb", XGBClassifier(eval_metric="mlogloss", random_state=42))
+    ]
+
+    stacking_model = StackingClassifier(
+        estimators=estimators,
+        final_estimator=LogisticRegression(max_iter=1000, random_state=42),
+        cv=5
+    )
+    stacking_model.fit(X_train_tfidf, y_train)
+    return stacking_model, vectorizer, label_encoder
+
+# =============================
+# LOAD MODEL, TF-IDF & ENCODER (AMAN UNTUK LOKAL & CLOUD)
+# =============================
+@st.cache_resource(show_spinner="Menyiapkan model Stacking Ensemble...")
+def load_artifacts():
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    model_path = os.path.join(base_dir, "stacking_dompet_digital_model.pkl")
+    tfidf_path = os.path.join(base_dir, "tfidf_vectorizer_stacking.pkl")
+    encoder_path = os.path.join(base_dir, "label_encoder_stacking.pkl")
+    dataset_path = os.path.join(base_dir, "dataset_aplikasi_dompet_digital.xlsx")
+
+    # 1. Coba muat file .pkl terlebih dahulu
+    try:
+        model = joblib.load(model_path)
+        tfidf = joblib.load(tfidf_path)
+        label_encoder = joblib.load(encoder_path)
+
+        # Validasi cepat untuk memastikan tidak ada error versi sklearn/xgboost saat prediksi
+        sample_vec = tfidf.transform(["pembayaran qris lancar"])
+        _ = model.predict(sample_vec)
+        return model, tfidf, label_encoder
+    except Exception:
+        # 2. Jika .pkl tidak kompatibel antar OS/versi Python/sklearn, latih otomatis di server
+        if not os.path.exists(dataset_path):
+            raise FileNotFoundError(
+                "File .pkl tidak kompatibel dengan server dan dataset "
+                "'dataset_aplikasi_dompet_digital.xlsx' tidak ditemukan."
+            )
+        return train_fallback_model(dataset_path)
+
+try:
+    model, tfidf, label_encoder = load_artifacts()
+except Exception as e:
+    st.error(f"Gagal memuat atau melatih model: {e}")
+    st.stop()
 
 # =============================
 # STREAMLIT UI
